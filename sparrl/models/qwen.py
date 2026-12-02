@@ -402,6 +402,11 @@ class QwenModelAdapter(ModelAdapter):
         os.replace(tmp_path, output_path)
         return output_path
 
+    def load_safetensors(self, input_path: Path) -> None:
+        self.model.load_hf_weights(
+            iter_safetensors_dir(Path(input_path)), require_complete=True
+        )
+
     def parameters(self) -> Iterable[nn.Parameter]:
         return self.model.parameters()
 

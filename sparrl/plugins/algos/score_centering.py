@@ -120,19 +120,24 @@ class ScoreCenteringLoss(PolicyLoss):
 
     def __init__(
         self,
-        is_mode: str = "none",
-        tis_clip: float = 2.0,
+        is_mode: str | None = None,
+        tis_clip: float | None = None,
         mis_bounds: tuple[float, float] = (0.5, 5.0),
         chunk_size: int = 1024,
         eps: float = 1e-6,
     ) -> None:
-        self.is_mode = is_mode
+        if is_mode is None:
+            effective_mode = "tis" if tis_clip is not None else "none"
+        else:
+            effective_mode = is_mode
+        effective_tis_clip = 2.0 if tis_clip is None else tis_clip
+        self.is_mode = effective_mode
         self.tis_clip = tis_clip
         self.mis_bounds = mis_bounds
         self.chunk_size = chunk_size
         self.eps = eps
         self._weight_fn = build_is_weight_fn(
-            is_mode=is_mode, tis_clip=tis_clip, mis_bounds=mis_bounds
+            is_mode=effective_mode, tis_clip=effective_tis_clip, mis_bounds=mis_bounds
         )
 
     def compute(self, logits: torch.Tensor, batch: SequenceBatch) -> LossOutput:
@@ -146,6 +151,8 @@ class ScoreCenteringLoss(PolicyLoss):
         head_q_logp = batch.active_extras["top_logprob_vals"].float()  # [N, K]
         sup_complete = batch.active_extras["support_complete"].bool()  # [N]
         sampled_ids = batch.active_target_ids.long()  # [N]
+        if batch.active_sampling_logprobs is None:
+            raise ValueError("ScoreCenteringLoss requires active_sampling_logprobs")
         sampled_q_logp = batch.active_sampling_logprobs.float()  # [N]
         advantages = batch.active_advantages.detach().float()  # [N]
 
@@ -239,8 +246,8 @@ class ScoreCenteringLoss(PolicyLoss):
 
 def build_score_centering_grpo(
     top_k_logprobs: int = 128,
-    is_mode: str = "none",
-    tis_clip: float = 2.0,
+    is_mode: str | None = None,
+    tis_clip: float | None = None,
     mis_bounds: tuple[float, float] = (0.5, 5.0),
     normalize_std: bool = False,
     chunk_size: int = 1024,
@@ -253,7 +260,8 @@ def build_score_centering_grpo(
             require_sampling_logprobs=True,
             require_model_logprobs=False,
             return_top_logprobs=top_k_logprobs,
-            required_extras=("top_logprob_ids", "top_logprob_vals", "support_complete"),
+            required_rollout_extras=("top_logprob_ids", "top_logprob_vals", "support_complete"),
+            required_train_extras=("top_logprob_ids", "top_logprob_vals", "support_complete"),
             require_unfiltered_sampling=True,
         ),
         advantage_estimator=GRPOAdvantage(normalize_std=normalize_std),

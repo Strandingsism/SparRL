@@ -23,3 +23,7 @@ class StepMetrics:
     param_delta_norm: float
     grad_norm: float
     algo_metrics: dict[str, float] = field(default_factory=dict)
+    mean_turns: float = 1.0
+    max_staleness_observed: int | None = None
+    dropped_stale_groups: int = 0
+    preempted_resumes: int = 0

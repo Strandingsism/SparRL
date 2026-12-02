@@ -16,6 +16,7 @@ from sparrl.plugins.base import (
     PerRolloutGrader,
     PluginRegistry,
     PolicyLoss,
+    RecordEnricher,
     RequestHook,
     StepResult,
 )
@@ -34,6 +35,7 @@ __all__ = [
     "PerRolloutGrader",
     "PluginRegistry",
     "PolicyLoss",
+    "RecordEnricher",
     "RequestHook",
     "StepResult",
 ]

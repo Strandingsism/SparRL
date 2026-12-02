@@ -506,4 +506,4 @@ async def test_single_turn_worker_excludes_non_empty_preempted_before_grading_an
     assert res2.rewards == [0.0, 1.0]
     assert res2.advantages == [-0.5, 0.5]
     assert len(store2) == 2
-    assert graded_ids == [[5, 6], [99, 8]]
+    assert sorted(graded_ids) == [[5, 6], [99, 8]]

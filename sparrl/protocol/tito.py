@@ -118,6 +118,7 @@ class SyncWeightsReq(msgspec.Struct, kw_only=True):
     source_uri: str
     pause_mode: PauseMode = PauseMode.PREEMPT_RETURN
     preempt_waiting: bool = True
+    resume: bool = True
 
 
 class WeightSyncReport(msgspec.Struct, kw_only=True):
@@ -131,4 +132,32 @@ class WeightSyncReport(msgspec.Struct, kw_only=True):
     failed_replicas: dict[str, str]
     drained_preempted_ids: list[str]
     undrained_preempted_ids: list[str]
+    error_msg: str | None = None
+    staged_policy_version: int | None = None
+
+
+class SleepReq(msgspec.Struct, kw_only=True):
+    """HTTP control payload for /v1/control/sleep."""
+
+    tags: list[str]
+    pause_mode: PauseMode = PauseMode.PREEMPT_RETURN
+    preempt_waiting: bool = True
+
+
+class WakeReq(msgspec.Struct, kw_only=True):
+    """HTTP control payload for /v1/control/wake."""
+
+    tags: list[str]
+    resume: bool = True
+
+
+class SleepWakeReport(msgspec.Struct, kw_only=True):
+    """HTTP response payload returned by /v1/control/sleep and /v1/control/wake."""
+
+    ok: bool
+    tags: list[str]
+    global_version: int
+    staged_policy_version: int | None
+    dispatch_locked: bool
+    failed_replicas: dict[str, str]
     error_msg: str | None = None

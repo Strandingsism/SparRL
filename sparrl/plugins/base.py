@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+import asyncio
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -49,8 +50,17 @@ class DataRequirements:
     require_sampling_logprobs: bool = True
     require_model_logprobs: bool = False
     return_top_logprobs: int = 0
-    required_extras: tuple[str, ...] = ()
+    required_rollout_extras: tuple[str, ...] = ()
+    required_train_extras: tuple[str, ...] = ()
     require_unfiltered_sampling: bool = False
+
+
+class RecordEnricher(ABC):
+    """Optional async post-rollout hook that populates train-time record extras."""
+
+    @abstractmethod
+    async def enrich(self, records: list[RolloutRecord]) -> None:
+        """Mutate records in place to add train-time extras before advantage computation."""
 
 
 class AdvantageEstimator(ABC):
@@ -71,12 +81,13 @@ class PolicyLoss(ABC):
 
 @dataclass(frozen=True)
 class AlgorithmPlugin:
-    """Orthogonal algorithm bundle: data requirements + advantage estimator + policy loss."""
+    """Orthogonal algorithm bundle: data requirements + enricher + advantage + policy loss."""
 
     name: str
     data_requirements: DataRequirements
     advantage_estimator: AdvantageEstimator
     policy_loss: PolicyLoss
+    record_enricher: RecordEnricher | None = None
 
 
 @dataclass
@@ -115,6 +126,19 @@ class PerRolloutGrader(ABC):
         response_token_ids: list[int],
     ) -> float:
         """Score one trajectory."""
+
+    async def agrade(
+        self,
+        problem: ProblemSpec,
+        response_text: str,
+        response_token_ids: list[int],
+    ) -> float:
+        """Async wrapper offloading potentially blocking grade() off the event loop."""
+        return float(
+            await asyncio.to_thread(
+                self.grade, problem, response_text, response_token_ids
+            )
+        )
 
 
 class GroupGrader(ABC):
@@ -156,6 +180,12 @@ class ModelAdapter(ABC):
     @abstractmethod
     def export_safetensors(self, output_path: Path) -> Path:
         """Atomically export current weights to a standard safetensors file."""
+
+    def load_safetensors(self, input_path: Path) -> None:
+        """Load weights from a safetensors file or directory into this model adapter."""
+        raise NotImplementedError(
+            f"{type(self).__name__} does not implement load_safetensors()"
+        )
 
     @abstractmethod
     def parameters(self) -> Iterable[nn.Parameter]:

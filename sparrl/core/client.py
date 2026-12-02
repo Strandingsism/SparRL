@@ -12,7 +12,10 @@ from sparrl.protocol.tito import (
     GenerateReq,
     GenerateResp,
     PauseMode,
+    SleepReq,
+    SleepWakeReport,
     SyncWeightsReq,
+    WakeReq,
     WeightSyncReport,
 )
 
@@ -31,8 +34,26 @@ class RolloutClient(ABC):
         source_uri: str,
         pause_mode: PauseMode = PauseMode.PREEMPT_RETURN,
         preempt_waiting: bool = True,
+        resume: bool = True,
     ) -> WeightSyncReport:
         """Trigger inference-side weight synchronization to target_version."""
+
+    async def sleep(
+        self,
+        tags: list[str],
+        pause_mode: PauseMode = PauseMode.PREEMPT_RETURN,
+        preempt_waiting: bool = True,
+    ) -> SleepWakeReport:
+        """Optionally offload KV cache and/or weights on the inference gateway."""
+        raise NotImplementedError(f"{type(self).__name__} does not implement sleep()")
+
+    async def wake(
+        self,
+        tags: list[str],
+        resume: bool = True,
+    ) -> SleepWakeReport:
+        """Optionally wake offloaded tags and publish any staged version."""
+        raise NotImplementedError(f"{type(self).__name__} does not implement wake()")
 
     @abstractmethod
     async def health(self) -> dict[str, Any]:
@@ -73,12 +94,14 @@ class HttpRolloutClient(RolloutClient):
         source_uri: str,
         pause_mode: PauseMode = PauseMode.PREEMPT_RETURN,
         preempt_waiting: bool = True,
+        resume: bool = True,
     ) -> WeightSyncReport:
         req = SyncWeightsReq(
             target_policy_version=target_version,
             source_uri=source_uri,
             pause_mode=pause_mode,
             preempt_waiting=preempt_waiting,
+            resume=resume,
         )
         resp = await self._client.post(
             "/v1/control/update_weights",
@@ -90,6 +113,45 @@ class HttpRolloutClient(RolloutClient):
                 f"HTTP /v1/control/update_weights failed ({resp.status_code}): {resp.text}"
             )
         return msgspec.json.decode(resp.content, type=WeightSyncReport)
+
+    async def sleep(
+        self,
+        tags: list[str],
+        pause_mode: PauseMode = PauseMode.PREEMPT_RETURN,
+        preempt_waiting: bool = True,
+    ) -> SleepWakeReport:
+        req = SleepReq(
+            tags=list(tags),
+            pause_mode=pause_mode,
+            preempt_waiting=preempt_waiting,
+        )
+        resp = await self._client.post(
+            "/v1/control/sleep",
+            content=msgspec.json.encode(req),
+            headers={"content-type": "application/json"},
+        )
+        if resp.status_code not in (200, 400, 503):
+            raise RuntimeError(
+                f"HTTP /v1/control/sleep failed ({resp.status_code}): {resp.text}"
+            )
+        return msgspec.json.decode(resp.content, type=SleepWakeReport)
+
+    async def wake(
+        self,
+        tags: list[str],
+        resume: bool = True,
+    ) -> SleepWakeReport:
+        req = WakeReq(tags=list(tags), resume=resume)
+        resp = await self._client.post(
+            "/v1/control/wake",
+            content=msgspec.json.encode(req),
+            headers={"content-type": "application/json"},
+        )
+        if resp.status_code not in (200, 400, 503):
+            raise RuntimeError(
+                f"HTTP /v1/control/wake failed ({resp.status_code}): {resp.text}"
+            )
+        return msgspec.json.decode(resp.content, type=SleepWakeReport)
 
     async def health(self) -> dict[str, Any]:
         resp = await self._client.get("/v1/health")

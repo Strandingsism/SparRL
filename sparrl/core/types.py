@@ -28,9 +28,10 @@ class RolloutRecord:
 
     Indexing contract:
     - token_ids and loss_mask both have full sequence length L = P + R (loss_mask[0] == 0).
-    - sampling_logprobs has shape [R], aligned in order to positions where loss_mask == 1.
+    - sampling_logprobs has shape [R] aligned to loss_mask == 1 positions, or None for offline data.
     - token_versions stores global offsets into token_ids (not segment-local offsets).
     - extras holds optional per-generated-token arrays whose axis-0 length equals R.
+    - turn_boundaries stores cumulative global end indices in token_ids after each completed turn.
     """
 
     rollout_id: str
@@ -39,7 +40,7 @@ class RolloutRecord:
     parent_rollout_id: str | None
     token_ids: list[int]
     loss_mask: list[int]
-    sampling_logprobs: np.ndarray
+    sampling_logprobs: np.ndarray | None
     token_versions: list[TokenVersionSpan]
     finish_reason: str
     reward: float
@@ -48,6 +49,7 @@ class RolloutRecord:
     extras: dict[str, np.ndarray] = field(default_factory=dict)
     min_policy_version: int | None = None
     max_policy_version: int | None = None
+    turn_boundaries: list[int] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -62,6 +64,8 @@ class GroupResult:
     min_policy_version: int | None
     max_policy_version: int | None
     skipped_zero_variance: bool = False
+    mean_turns: float = 1.0
+    preempted_resumes: int = 0
 
 
 @dataclass
@@ -74,7 +78,7 @@ class SequenceBatch:
     cu_seqlens: torch.Tensor  # [B + 1] int32
     active_indices: torch.Tensor  # [T_active] int64 (indices in [0, T_total))
     active_target_ids: torch.Tensor  # [T_active] int64
-    active_sampling_logprobs: torch.Tensor  # [T_active] float32
+    active_sampling_logprobs: torch.Tensor | None  # [T_active] float32 or None for offline data
     active_advantages: torch.Tensor  # [T_active] float32
     active_extras: dict[str, torch.Tensor]
     min_policy_version: int | None
@@ -88,7 +92,11 @@ class SequenceBatch:
             cu_seqlens=self.cu_seqlens.to(device=device),
             active_indices=self.active_indices.to(device=device),
             active_target_ids=self.active_target_ids.to(device=device),
-            active_sampling_logprobs=self.active_sampling_logprobs.to(device=device),
+            active_sampling_logprobs=(
+                self.active_sampling_logprobs.to(device=device)
+                if self.active_sampling_logprobs is not None
+                else None
+            ),
             active_advantages=self.active_advantages.to(device=device),
             active_extras={k: v.to(device=device) for k, v in self.active_extras.items()},
             min_policy_version=self.min_policy_version,
@@ -214,6 +222,7 @@ class SequencePacker:
         active_targets: list[int] = []
         active_slps: list[np.ndarray] = []
         active_advs: list[np.ndarray] = []
+        has_sampling_logprobs = records[0].sampling_logprobs is not None
         extra_keys = set(records[0].extras.keys())
         extras_lists: dict[str, list[np.ndarray]] = {k: [] for k in extra_keys}
 
@@ -235,6 +244,10 @@ class SequencePacker:
                 raise ValueError(
                     f"Rollout '{rec.rollout_id}' must have loss_mask[0] == 0 (prompt boundary)"
                 )
+            if (rec.sampling_logprobs is not None) != has_sampling_logprobs:
+                raise ValueError(
+                    f"Inconsistent sampling_logprobs presence across batch at rollout '{rec.rollout_id}'"
+                )
             if set(rec.extras.keys()) != extra_keys:
                 raise ValueError(
                     f"Inconsistent extras keys across batch: expected {sorted(extra_keys)}, "
@@ -247,17 +260,19 @@ class SequencePacker:
             n_inp = len(inp)
             local_active = [i for i, m in enumerate(smask) if m == 1]
             r = len(local_active)
-            if len(rec.sampling_logprobs) != r:
-                raise ValueError(
-                    f"Rollout '{rec.rollout_id}' sampling_logprobs len "
-                    f"{len(rec.sampling_logprobs)} != active count {r}"
-                )
+            if has_sampling_logprobs:
+                assert rec.sampling_logprobs is not None
+                if len(rec.sampling_logprobs) != r:
+                    raise ValueError(
+                        f"Rollout '{rec.rollout_id}' sampling_logprobs len "
+                        f"{len(rec.sampling_logprobs)} != active count {r}"
+                    )
+                active_slps.append(np.asarray(rec.sampling_logprobs, dtype=np.float32))
 
             all_input_ids.extend(inp)
             all_pos_ids.extend(range(n_inp))
             active_indices.extend(cursor + i for i in local_active)
             active_targets.extend(tgt[i] for i in local_active)
-            active_slps.append(np.asarray(rec.sampling_logprobs, dtype=np.float32))
 
             if rec.advantage is None:
                 adv_arr = np.zeros((r,), dtype=np.float32)
@@ -305,6 +320,14 @@ class SequencePacker:
                 device=device
             )
 
+        active_slp_tensor = (
+            torch.from_numpy(
+                np.ascontiguousarray(np.concatenate(active_slps, axis=0))
+            ).to(device=device)
+            if has_sampling_logprobs
+            else None
+        )
+
         return SequenceBatch(
             rollout_ids=tuple(r.rollout_id for r in records),
             input_ids=torch.tensor(all_input_ids, dtype=torch.int64, device=device),
@@ -312,9 +335,7 @@ class SequencePacker:
             cu_seqlens=torch.tensor(cu_seqlens, dtype=torch.int32, device=device),
             active_indices=torch.tensor(active_indices, dtype=torch.int64, device=device),
             active_target_ids=torch.tensor(active_targets, dtype=torch.int64, device=device),
-            active_sampling_logprobs=torch.from_numpy(
-                np.ascontiguousarray(np.concatenate(active_slps, axis=0))
-            ).to(device=device),
+            active_sampling_logprobs=active_slp_tensor,
             active_advantages=torch.from_numpy(
                 np.ascontiguousarray(np.concatenate(active_advs, axis=0))
             ).to(device=device),

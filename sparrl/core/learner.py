@@ -34,8 +34,52 @@ class SafetensorsWeightPublisher:
     """Atomically exports updated weights as .safetensors and syncs the inference gateway."""
 
     def __init__(self, export_dir: str | Path) -> None:
-        self.export_dir = Path(export_dir)
+        self.export_dir = Path(export_dir).resolve()
         self.export_dir.mkdir(parents=True, exist_ok=True)
+
+    async def sync_exported(
+        self,
+        exported_path: Path,
+        client: RolloutClient,
+        target_version: int,
+        pause_mode: PauseMode = PauseMode.PREEMPT_RETURN,
+        preempt_waiting: bool = True,
+        resume: bool = True,
+    ) -> WeightSyncReport:
+        resolved_uri = str(Path(exported_path).resolve())
+        if resume:
+            report = await client.sync_weights(
+                target_version=target_version,
+                source_uri=resolved_uri,
+                pause_mode=pause_mode,
+                preempt_waiting=preempt_waiting,
+            )
+            if (
+                not report.ok
+                or report.global_version != target_version
+                or report.staged_policy_version is not None
+                or report.dispatch_locked
+            ):
+                raise RuntimeError(
+                    f"Weight sync to version {target_version} failed: {report}"
+                )
+        else:
+            report = await client.sync_weights(
+                target_version=target_version,
+                source_uri=resolved_uri,
+                pause_mode=pause_mode,
+                preempt_waiting=preempt_waiting,
+                resume=False,
+            )
+            if (
+                not report.ok
+                or report.staged_policy_version != target_version
+                or not report.dispatch_locked
+            ):
+                raise RuntimeError(
+                    f"Staged weight sync to version {target_version} failed: {report}"
+                )
+        return report
 
     async def publish(
         self,
@@ -44,19 +88,18 @@ class SafetensorsWeightPublisher:
         target_version: int,
         pause_mode: PauseMode = PauseMode.PREEMPT_RETURN,
         preempt_waiting: bool = True,
+        resume: bool = True,
     ) -> tuple[Path, WeightSyncReport]:
         out_path = self.export_dir / f"weights_v{target_version}.safetensors"
         exported = model_adapter.export_safetensors(out_path)
-        report = await client.sync_weights(
+        report = await self.sync_exported(
+            exported_path=exported,
+            client=client,
             target_version=target_version,
-            source_uri=str(exported),
             pause_mode=pause_mode,
             preempt_waiting=preempt_waiting,
+            resume=resume,
         )
-        if not report.ok or report.global_version != target_version:
-            raise RuntimeError(
-                f"Weight sync to version {target_version} failed: {report}"
-            )
         return exported, report
 
 
@@ -120,6 +163,20 @@ class Learner:
         """Fetch payloads by ref, check pre-update numerical parity, run backward + step."""
         records = self.store.get_batch(rollout_refs)
         batch: SequenceBatch = SequencePacker.pack(records, device=self.device)
+        reqs = self.algorithm.data_requirements
+        if reqs.require_sampling_logprobs and batch.active_sampling_logprobs is None:
+            raise ValueError(
+                f"Algorithm '{self.algorithm.name}' requires sampling_logprobs, "
+                "but packed batch has active_sampling_logprobs=None"
+            )
+        missing_train_extras = [
+            k for k in reqs.required_train_extras if k not in batch.active_extras
+        ]
+        if missing_train_extras:
+            raise ValueError(
+                f"Algorithm '{self.algorithm.name}' requires train extras "
+                f"{missing_train_extras}, got {sorted(batch.active_extras)}"
+            )
         version_before = self.policy_version
 
         self.model_adapter.train(True)
@@ -137,7 +194,8 @@ class Learner:
         zero_diff_mean: float | None = None
         zero_diff_max: float | None = None
         if (
-            batch.min_policy_version == version_before
+            batch.active_sampling_logprobs is not None
+            and batch.min_policy_version == version_before
             and batch.max_policy_version == version_before
         ):
             train_lp = self._compute_sampled_logprobs_chunked(
@@ -188,6 +246,12 @@ class Learner:
 
         rewards = [r.reward for r in records]
         advs = batch.active_advantages.detach().float()
+        mean_turns = sum(max(len(r.turn_boundaries), 1) for r in records) / len(records)
+        max_staleness_obs = (
+            version_before - batch.min_policy_version
+            if batch.min_policy_version is not None
+            else None
+        )
         metrics = StepMetrics(
             step=self.global_step,
             policy_version_before=version_before,
@@ -203,6 +267,8 @@ class Learner:
             param_delta_norm=param_delta_norm,
             grad_norm=grad_norm,
             algo_metrics=dict(loss_out.metrics),
+            mean_turns=mean_turns,
+            max_staleness_observed=max_staleness_obs,
         )
         self.store.release(rollout_refs)
         return metrics

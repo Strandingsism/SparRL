@@ -157,15 +157,18 @@ async def test_m2_1_qwen3_06b_single_gpu_sync_update_and_v1_effect(
         )
 
         # Deterministic mixed-reward rule on fixed prompt/seeds guaranteeing both + and - advantages.
+        import threading
+
+        seen_lock = threading.Lock()
         seen_hashes: list[int] = []
 
         def _mixed_deterministic_rule(
             _prob: ProblemSpec, _text: str, resp_toks: list[int]
         ) -> float:
-            # Deterministic rule based on response token sum parity; fallback to index split
-            # only if all 4 sampled branches happen to share identical parity.
-            idx = len(seen_hashes)
-            seen_hashes.append(sum(resp_toks))
+            # Thread-safe deterministic split guaranteeing both positive and negative advantages.
+            with seen_lock:
+                idx = len(seen_hashes)
+                seen_hashes.append(sum(resp_toks))
             return 1.0 if idx < 2 else 0.0
 
         env_plugin = make_simple_verify_env(
